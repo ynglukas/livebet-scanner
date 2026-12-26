@@ -266,6 +266,36 @@ def render_live_scanner():
             stats = collect_stats(fixture)
             score, reasons = screening_score(minute, stats, hg, ag)
 
+            # Compare this refresh with the previous snapshot for the same fixture.
+            fixture_id = str(fixture.get("id", f"{home}-{away}"))
+            current_totals = {
+                key: stats["home"].get(key, 0) + stats["away"].get(key, 0)
+                for key in ("shots", "shots_on_target", "corners")
+            }
+            previous_snapshots = st.session_state.get("stat_snapshots", {})
+            previous = previous_snapshots.get(fixture_id)
+            deltas = {
+                key: current_totals[key] - previous.get(key, current_totals[key])
+                for key in current_totals
+            } if previous else {key: 0 for key in current_totals}
+            if not previous:
+                signal = "NEW BASELINE"
+                signal_detail = "Waiting for the next refresh to measure changes."
+            elif not any(k in stats[side] for side in ("home", "away") for k in current_totals):
+                signal = "INSUFFICIENT DATA"
+                signal_detail = "The provider has not supplied usable attacking statistics."
+            else:
+                activity = deltas["shots"] + (2 * deltas["shots_on_target"]) + deltas["corners"]
+                if activity >= 3 or deltas["shots_on_target"] >= 1:
+                    signal = "RISING PRESSURE"
+                    signal_detail = "Attacking statistics increased since the previous refresh."
+                elif activity <= 0:
+                    signal = "LOW / NO INCREASE"
+                    signal_detail = "No increase in the tracked attacking statistics."
+                else:
+                    signal = "SOME INCREASE"
+                    signal_detail = "A small increase in tracked attacking statistics."
+
             has_stats = any(
                 stats[side].get(key) is not None
                 for side in ("home", "away")
@@ -274,7 +304,7 @@ def render_live_scanner():
             in_window = minute is not None and min_minute <= minute <= max_minute
 
             # Keep the original qualification rule unchanged.
-            item = (fixture, home, away, hg, ag, minute, stats, score, reasons)
+            item = (fixture, home, away, hg, ag, minute, stats, score, reasons, signal, signal_detail, deltas, previous is not None)
             analysed.append(item)
 
             if in_window and has_stats and score >= min_score:
@@ -299,17 +329,30 @@ def render_live_scanner():
                 "Screen score": score,
                 "Shots": int(stats["home"].get("shots", 0) + stats["away"].get("shots", 0)),
                 "On target": int(stats["home"].get("shots_on_target", 0) + stats["away"].get("shots_on_target", 0)),
-                "Corners": int(stats["home"].get("corners", 0) + stats["away"].get("corners", 0)),
+                "Corners": int(current_totals["corners"]),
+                "Shots Δ": f"{deltas['shots']:+.0f}" if previous else "—",
+                "SOT Δ": f"{deltas['shots_on_target']:+.0f}" if previous else "—",
+                "Corners Δ": f"{deltas['corners']:+.0f}" if previous else "—",
+                "Smart signal": signal,
                 "Status": status,
             })
 
+        # Keep only current live fixtures so ended/disappeared matches do not linger.
+        st.session_state.stat_snapshots = {
+            str(f.get("id", "")): {
+                key: collect_stats(f)["home"].get(key, 0) + collect_stats(f)["away"].get(key, 0)
+                for key in ("shots", "shots_on_target", "corners")
+            }
+            for f in fixtures
+        }
         st.dataframe(rows, use_container_width=True, hide_index=True)
 
-        st.subheader("Shortlist and watchlist")
+        st.subheader("Shortlist, watchlist and smart signals")
+        st.caption("Smart signals compare cumulative match statistics across 60-second refreshes. They indicate changes in activity only; they do not estimate goal probability or establish betting value.")
         st.caption(
             "QUALIFIED meets your current filters. NEAR QUALIFIER is within 10 score points "
             "of your threshold. WATCHLIST is within 20 points. These are screening labels, "
-            "not probabilities or betting signals."
+            "not probabilities or betting recommendations."
         )
 
         m1, m2, m3, m4 = st.columns(4)
@@ -324,13 +367,20 @@ def render_live_scanner():
                 st.caption(empty_message)
                 return
             for item in items:
-                fixture, home, away, hg, ag, minute, stats, score, reasons = item
+                fixture, home, away, hg, ag, minute, stats, score, reasons, signal, signal_detail, deltas, has_previous = item
                 minute_label = f"{minute}'" if minute is not None else "Minute unavailable"
                 with st.expander(f"{home} {hg}-{ag} {away} • {minute_label} • Score {score}/100"):
                     st.write(
                         "Screening signals: "
                         + (", ".join(reasons) if reasons else "No strong signals.")
                     )
+                    st.markdown(f"**Smart signal: {signal}** — {signal_detail}")
+                    if has_previous:
+                        st.caption(
+                            f"Since last refresh: shots {deltas['shots']:+.0f}, "
+                            f"shots on target {deltas['shots_on_target']:+.0f}, "
+                            f"corners {deltas['corners']:+.0f}."
+                        )
                     c1, c2, c3 = st.columns(3)
                     c1.metric("Shots", int(stats["home"].get("shots", 0) + stats["away"].get("shots", 0)))
                     c2.metric("Shots on target", int(stats["home"].get("shots_on_target", 0) + stats["away"].get("shots_on_target", 0)))
