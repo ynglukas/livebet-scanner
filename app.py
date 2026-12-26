@@ -228,119 +228,126 @@ if not token:
     st.info("Do not put the token in GitHub or share it in chat.")
     st.stop()
 
-if "fixtures" not in st.session_state:
-    st.session_state.fixtures = None
-if refresh or st.session_state.fixtures is None:
-    with st.spinner("Loading live fixtures from Sportmonks..."):
+@st.fragment(run_every="60s")
+def render_live_scanner():
+    # This fragment refreshes only the live-match area every 60 seconds.
+    # One Sportmonks request is made per refresh cycle.
+    with st.spinner("Updating live fixtures from Sportmonks..."):
         try:
             st.session_state.fixtures = fetch_live_fixtures(token)
             st.session_state.fetch_error = None
+            st.session_state.last_refresh = __import__("datetime").datetime.now().astimezone().strftime("%H:%M:%S")
         except Exception as exc:
             st.session_state.fetch_error = str(exc)
-            st.session_state.fixtures = []
+            if "fixtures" not in st.session_state:
+                st.session_state.fixtures = []
 
-if st.session_state.get("fetch_error"):
-    st.error(st.session_state.fetch_error)
-    st.caption("If the endpoint is not included in your Sportmonks plan, the app cannot retrieve live fixtures from it.")
-    st.stop()
+    if st.session_state.get("fetch_error"):
+        st.error(st.session_state.fetch_error)
+        st.caption("If the endpoint is not included in your Sportmonks plan, the app cannot retrieve live fixtures from it.")
+        st.stop()
 
-fixtures = st.session_state.fixtures or []
-st.subheader(f"Live fixtures ({len(fixtures)})")
-if not fixtures:
-    st.info("Sportmonks returned no in-play fixtures right now. Try refreshing during a live match.")
-else:
-    rows = []
-    analysed = []
-    qualified = []
-    near_qualifiers = []
-    watchlist = []
+    fixtures = st.session_state.fixtures or []
+    st.caption(f"Auto-refresh: every 60 seconds • Last update: {st.session_state.get('last_refresh', 'not yet updated')}")
+    st.subheader(f"Live fixtures ({len(fixtures)})")
+    if not fixtures:
+        st.info("Sportmonks returned no in-play fixtures right now. Try refreshing during a live match.")
+    else:
+        rows = []
+        analysed = []
+        qualified = []
+        near_qualifiers = []
+        watchlist = []
 
-    for fixture in fixtures:
-        home, away, by_id = team_names(fixture)
-        hg, ag = current_score(fixture, by_id)
-        minute = match_minute(fixture)
-        stats = collect_stats(fixture)
-        score, reasons = screening_score(minute, stats, hg, ag)
+        for fixture in fixtures:
+            home, away, by_id = team_names(fixture)
+            hg, ag = current_score(fixture, by_id)
+            minute = match_minute(fixture)
+            stats = collect_stats(fixture)
+            score, reasons = screening_score(minute, stats, hg, ag)
 
-        has_stats = any(
-            stats[side].get(key) is not None
-            for side in ("home", "away")
-            for key in ("shots", "shots_on_target", "corners")
+            has_stats = any(
+                stats[side].get(key) is not None
+                for side in ("home", "away")
+                for key in ("shots", "shots_on_target", "corners")
+            )
+            in_window = minute is not None and min_minute <= minute <= max_minute
+
+            # Keep the original qualification rule unchanged.
+            item = (fixture, home, away, hg, ag, minute, stats, score, reasons)
+            analysed.append(item)
+
+            if in_window and has_stats and score >= min_score:
+                status = "QUALIFIED"
+                qualified.append(item)
+            elif in_window and has_stats and score >= max(0, min_score - 10):
+                status = "NEAR QUALIFIER"
+                near_qualifiers.append(item)
+            elif in_window and has_stats and score >= max(0, min_score - 20):
+                status = "WATCHLIST"
+                watchlist.append(item)
+            elif not has_stats:
+                status = "PASS — insufficient stats"
+            elif not in_window:
+                status = "PASS — outside minute window"
+            else:
+                status = "PASS"
+
+            rows.append({
+                "Match": f"{home} {hg}-{ag} {away}",
+                "Minute": f"{minute}'" if minute is not None else "Not supplied",
+                "Screen score": score,
+                "Shots": int(stats["home"].get("shots", 0) + stats["away"].get("shots", 0)),
+                "On target": int(stats["home"].get("shots_on_target", 0) + stats["away"].get("shots_on_target", 0)),
+                "Corners": int(stats["home"].get("corners", 0) + stats["away"].get("corners", 0)),
+                "Status": status,
+            })
+
+        st.dataframe(rows, use_container_width=True, hide_index=True)
+
+        st.subheader("Shortlist and watchlist")
+        st.caption(
+            "QUALIFIED meets your current filters. NEAR QUALIFIER is within 10 score points "
+            "of your threshold. WATCHLIST is within 20 points. These are screening labels, "
+            "not probabilities or betting signals."
         )
-        in_window = minute is not None and min_minute <= minute <= max_minute
 
-        # Keep the original qualification rule unchanged.
-        item = (fixture, home, away, hg, ag, minute, stats, score, reasons)
-        analysed.append(item)
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Qualified", len(qualified))
+        m2.metric("Near qualifiers", len(near_qualifiers))
+        m3.metric("Watchlist", len(watchlist))
+        m4.metric("Passed", len(fixtures) - len(qualified) - len(near_qualifiers) - len(watchlist))
 
-        if in_window and has_stats and score >= min_score:
-            status = "QUALIFIED"
-            qualified.append(item)
-        elif in_window and has_stats and score >= max(0, min_score - 10):
-            status = "NEAR QUALIFIER"
-            near_qualifiers.append(item)
-        elif in_window and has_stats and score >= max(0, min_score - 20):
-            status = "WATCHLIST"
-            watchlist.append(item)
-        elif not has_stats:
-            status = "PASS — insufficient stats"
-        elif not in_window:
-            status = "PASS — outside minute window"
-        else:
-            status = "PASS"
+        def show_group(title: str, items: List[Tuple], empty_message: str) -> None:
+            st.markdown(f"**{title}**")
+            if not items:
+                st.caption(empty_message)
+                return
+            for item in items:
+                fixture, home, away, hg, ag, minute, stats, score, reasons = item
+                minute_label = f"{minute}'" if minute is not None else "Minute unavailable"
+                with st.expander(f"{home} {hg}-{ag} {away} • {minute_label} • Score {score}/100"):
+                    st.write(
+                        "Screening signals: "
+                        + (", ".join(reasons) if reasons else "No strong signals.")
+                    )
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Shots", int(stats["home"].get("shots", 0) + stats["away"].get("shots", 0)))
+                    c2.metric("Shots on target", int(stats["home"].get("shots_on_target", 0) + stats["away"].get("shots_on_target", 0)))
+                    c3.metric("Corners", int(stats["home"].get("corners", 0) + stats["away"].get("corners", 0)))
+                    st.caption(
+                        "This is a statistical screening category only. Check current bookmaker "
+                        "odds and market context separately; no bet is recommended automatically."
+                    )
 
-        rows.append({
-            "Match": f"{home} {hg}-{ag} {away}",
-            "Minute": f"{minute}'" if minute is not None else "Not supplied",
-            "Screen score": score,
-            "Shots": int(stats["home"].get("shots", 0) + stats["away"].get("shots", 0)),
-            "On target": int(stats["home"].get("shots_on_target", 0) + stats["away"].get("shots_on_target", 0)),
-            "Corners": int(stats["home"].get("corners", 0) + stats["away"].get("corners", 0)),
-            "Status": status,
-        })
+        show_group("Qualified", qualified, "No matches currently meet all your filters.")
+        show_group("Near qualifiers", near_qualifiers, "No matches are within 10 points below your score threshold.")
+        show_group("Watchlist", watchlist, "No matches are within 20 points below your score threshold.")
+        if not qualified and not near_qualifiers and not watchlist:
+            st.info("No matches currently have enough usable statistics to enter the shortlist. PASS is the sensible result; do not force a bet.")
 
-    st.dataframe(rows, use_container_width=True, hide_index=True)
 
-    st.subheader("Shortlist and watchlist")
-    st.caption(
-        "QUALIFIED meets your current filters. NEAR QUALIFIER is within 10 score points "
-        "of your threshold. WATCHLIST is within 20 points. These are screening labels, "
-        "not probabilities or betting signals."
-    )
-
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Qualified", len(qualified))
-    m2.metric("Near qualifiers", len(near_qualifiers))
-    m3.metric("Watchlist", len(watchlist))
-    m4.metric("Passed", len(fixtures) - len(qualified) - len(near_qualifiers) - len(watchlist))
-
-    def show_group(title: str, items: List[Tuple], empty_message: str) -> None:
-        st.markdown(f"**{title}**")
-        if not items:
-            st.caption(empty_message)
-            return
-        for item in items:
-            fixture, home, away, hg, ag, minute, stats, score, reasons = item
-            minute_label = f"{minute}'" if minute is not None else "Minute unavailable"
-            with st.expander(f"{home} {hg}-{ag} {away} • {minute_label} • Score {score}/100"):
-                st.write(
-                    "Screening signals: "
-                    + (", ".join(reasons) if reasons else "No strong signals.")
-                )
-                c1, c2, c3 = st.columns(3)
-                c1.metric("Shots", int(stats["home"].get("shots", 0) + stats["away"].get("shots", 0)))
-                c2.metric("Shots on target", int(stats["home"].get("shots_on_target", 0) + stats["away"].get("shots_on_target", 0)))
-                c3.metric("Corners", int(stats["home"].get("corners", 0) + stats["away"].get("corners", 0)))
-                st.caption(
-                    "This is a statistical screening category only. Check current bookmaker "
-                    "odds and market context separately; no bet is recommended automatically."
-                )
-
-    show_group("Qualified", qualified, "No matches currently meet all your filters.")
-    show_group("Near qualifiers", near_qualifiers, "No matches are within 10 points below your score threshold.")
-    show_group("Watchlist", watchlist, "No matches are within 20 points below your score threshold.")
-    if not qualified and not near_qualifiers and not watchlist:
-        st.info("No matches currently have enough usable statistics to enter the shortlist. PASS is the sensible result; do not force a bet.")
+render_live_scanner()
 
 st.divider()
 st.subheader("Two-selection odds calculator")
