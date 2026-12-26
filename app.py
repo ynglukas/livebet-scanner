@@ -1,5 +1,7 @@
 import math
 import os
+import re
+from difflib import SequenceMatcher
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
@@ -11,11 +13,12 @@ REQUEST_TIMEOUT = 25
 st.set_page_config(page_title="LiveBet Scanner", page_icon="⚽", layout="wide")
 
 st.title("⚽ LiveBet Scanner")
-st.caption("Live match screening assistant • Use bookmaker odds you verify yourself")
+st.caption("Live match screening assistant • Automatic Sportmonks stats + SportyBet odds feed")
 
 with st.sidebar:
     st.header("Connection")
-    st.write("Data provider: Sportmonks")
+    st.write("Match data: Sportmonks")
+    st.write("Odds data: OddsRelay → SportyBet Nigeria")
     st.caption("Your API token is read from Streamlit Secrets and is never displayed.")
     refresh = st.button("Refresh live matches", type="primary", use_container_width=True)
     st.divider()
@@ -59,6 +62,80 @@ def fetch_live_fixtures(token: str) -> List[Dict[str, Any]]:
     if isinstance(payload, dict):
         return payload.get("data") or []
     return []
+
+ODDSRELAY_URL = "https://api.oddsrelay.io/v2/odds/raw"
+
+def get_oddsrelay_key() -> Optional[str]:
+    try:
+        value = st.secrets.get("ODDSRELAY_API_KEY")
+    except Exception:
+        value = None
+    if not value:
+        value = os.environ.get("ODDSRELAY_API_KEY")
+    return str(value).strip() if value else None
+
+def fetch_sportybet_inplay(key: str) -> List[Dict[str, Any]]:
+    # Nigeria raw feed; restrict to SportyBet and live football.
+    params = {
+        "region": "ng",
+        "sports": "soccer",
+        "bookmakers": "sportybet_ng",
+        "inPlay": "only",
+        "limit": 250,
+    }
+    headers = {"Authorization": f"Bearer {key}", "Accept": "application/json", "Accept-Encoding": "gzip"}
+    response = requests.get(ODDSRELAY_URL, headers=headers, params=params, timeout=REQUEST_TIMEOUT)
+    if response.status_code == 401:
+        raise RuntimeError("OddsRelay rejected the key (401). Check ODDSRELAY_API_KEY in Streamlit Secrets.")
+    if response.status_code == 402:
+        raise RuntimeError("OddsRelay token balance is insufficient. Check your plan or remaining tokens.")
+    if response.status_code == 403:
+        raise RuntimeError("OddsRelay denied access (403). Check that your key includes Nigeria raw odds and SportyBet.")
+    if response.status_code == 429:
+        raise RuntimeError("OddsRelay rate limit reached (429). The app will retry on the next refresh.")
+    response.raise_for_status()
+    payload = response.json()
+    return payload.get("data", []) if isinstance(payload, dict) else []
+
+def norm_team(name: str) -> str:
+    name = str(name or "").lower()
+    name = re.sub(r"\b(fc|sc|afc|cf|club)\b", " ", name)
+    return re.sub(r"[^a-z0-9]", "", name)
+
+def match_odds_event(home: str, away: str, odds_events: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    h, a = norm_team(home), norm_team(away)
+    best, best_score = None, 0.0
+    for event in odds_events:
+        oh, oa = norm_team(event.get("home_team", "")), norm_team(event.get("away_team", ""))
+        direct = (SequenceMatcher(None, h, oh).ratio() + SequenceMatcher(None, a, oa).ratio()) / 2
+        reverse = (SequenceMatcher(None, h, oa).ratio() + SequenceMatcher(None, a, oh).ratio()) / 2
+        score = max(direct, reverse)
+        if score > best_score:
+            best, best_score = event, score
+    return best if best_score >= 0.78 else None
+
+def extract_sportybet_prices(event: Dict[str, Any]) -> List[Dict[str, Any]]:
+    prices = []
+    for bookmaker in event.get("bookmakers", []) or []:
+        if bookmaker.get("key") != "sportybet_ng":
+            continue
+        for market in bookmaker.get("markets", []) or []:
+            market_key = market.get("key", "")
+            for outcome in market.get("outcomes", []) or []:
+                price = outcome.get("price")
+                try:
+                    price = float(price)
+                except (TypeError, ValueError):
+                    continue
+                if price > 1.0:
+                    prices.append({
+                        "market": market_key,
+                        "selection": outcome.get("name") or outcome.get("side") or "Unknown",
+                        "odds": price,
+                        "point": outcome.get("point"),
+                        "updated": market.get("last_update") or bookmaker.get("last_update"),
+                    })
+    return prices
 
 def relation_list(value: Any) -> List[Dict[str, Any]]:
     if isinstance(value, list):
@@ -236,6 +313,18 @@ def render_live_scanner():
         try:
             st.session_state.fixtures = fetch_live_fixtures(token)
             st.session_state.fetch_error = None
+            odds_key = get_oddsrelay_key()
+            if odds_key:
+                try:
+                    st.session_state.sportybet_odds = fetch_sportybet_inplay(odds_key)
+                    st.session_state.odds_error = None
+                    st.session_state.odds_refresh = __import__("datetime").datetime.now().astimezone().strftime("%H:%M:%S")
+                except Exception as odds_exc:
+                    st.session_state.odds_error = str(odds_exc)
+                    st.session_state.sportybet_odds = st.session_state.get("sportybet_odds", [])
+            else:
+                st.session_state.odds_error = "Add ODDSRELAY_API_KEY in Streamlit Cloud → Settings → Secrets."
+                st.session_state.sportybet_odds = []
             st.session_state.last_refresh = __import__("datetime").datetime.now().astimezone().strftime("%H:%M:%S")
         except Exception as exc:
             st.session_state.fetch_error = str(exc)
@@ -323,8 +412,15 @@ def render_live_scanner():
             else:
                 status = "PASS"
 
+            odds_event = match_odds_event(home, away, st.session_state.get("sportybet_odds", []))
+            sporty_prices = extract_sportybet_prices(odds_event) if odds_event else []
+            h2h_prices = [x for x in sporty_prices if x["market"] == "h2h"]
+            h2h_text = " | ".join(f"{x['selection']}: {x['odds']:.2f}" for x in h2h_prices[:3]) if h2h_prices else ("No matched prices" if not odds_event else "No H2H price")
+
             rows.append({
                 "Match": f"{home} {hg}-{ag} {away}",
+                "SportyBet H2H": h2h_text,
+                "Odds match": "Matched" if odds_event else "Not matched",
                 "Minute": f"{minute}'" if minute is not None else "Not supplied",
                 "Screen score": score,
                 "Shots": int(stats["home"].get("shots", 0) + stats["away"].get("shots", 0)),
@@ -338,84 +434,4 @@ def render_live_scanner():
             })
 
         # Keep only current live fixtures so ended/disappeared matches do not linger.
-        st.session_state.stat_snapshots = {
-            str(f.get("id", "")): {
-                key: collect_stats(f)["home"].get(key, 0) + collect_stats(f)["away"].get(key, 0)
-                for key in ("shots", "shots_on_target", "corners")
-            }
-            for f in fixtures
-        }
-        st.dataframe(rows, use_container_width=True, hide_index=True)
-
-        st.subheader("Shortlist, watchlist and smart signals")
-        st.caption("Smart signals compare cumulative match statistics across 60-second refreshes. They indicate changes in activity only; they do not estimate goal probability or establish betting value.")
-        st.caption(
-            "QUALIFIED meets your current filters. NEAR QUALIFIER is within 10 score points "
-            "of your threshold. WATCHLIST is within 20 points. These are screening labels, "
-            "not probabilities or betting recommendations."
-        )
-
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Qualified", len(qualified))
-        m2.metric("Near qualifiers", len(near_qualifiers))
-        m3.metric("Watchlist", len(watchlist))
-        m4.metric("Passed", len(fixtures) - len(qualified) - len(near_qualifiers) - len(watchlist))
-
-        def show_group(title: str, items: List[Tuple], empty_message: str) -> None:
-            st.markdown(f"**{title}**")
-            if not items:
-                st.caption(empty_message)
-                return
-            for item in items:
-                fixture, home, away, hg, ag, minute, stats, score, reasons, signal, signal_detail, deltas, has_previous = item
-                minute_label = f"{minute}'" if minute is not None else "Minute unavailable"
-                with st.expander(f"{home} {hg}-{ag} {away} • {minute_label} • Score {score}/100"):
-                    st.write(
-                        "Screening signals: "
-                        + (", ".join(reasons) if reasons else "No strong signals.")
-                    )
-                    st.markdown(f"**Smart signal: {signal}** — {signal_detail}")
-                    if has_previous:
-                        st.caption(
-                            f"Since last refresh: shots {deltas['shots']:+.0f}, "
-                            f"shots on target {deltas['shots_on_target']:+.0f}, "
-                            f"corners {deltas['corners']:+.0f}."
-                        )
-                    c1, c2, c3 = st.columns(3)
-                    c1.metric("Shots", int(stats["home"].get("shots", 0) + stats["away"].get("shots", 0)))
-                    c2.metric("Shots on target", int(stats["home"].get("shots_on_target", 0) + stats["away"].get("shots_on_target", 0)))
-                    c3.metric("Corners", int(stats["home"].get("corners", 0) + stats["away"].get("corners", 0)))
-                    st.caption(
-                        "This is a statistical screening category only. Check current bookmaker "
-                        "odds and market context separately; no bet is recommended automatically."
-                    )
-
-        show_group("Qualified", qualified, "No matches currently meet all your filters.")
-        show_group("Near qualifiers", near_qualifiers, "No matches are within 10 points below your score threshold.")
-        show_group("Watchlist", watchlist, "No matches are within 20 points below your score threshold.")
-        if not qualified and not near_qualifiers and not watchlist:
-            st.info("No matches currently have enough usable statistics to enter the shortlist. PASS is the sensible result; do not force a bet.")
-
-
-render_live_scanner()
-
-st.divider()
-st.subheader("Two-selection odds calculator")
-st.caption("Enter prices currently displayed by your bookmaker. The app does not invent or fetch odds.")
-col1, col2 = st.columns(2)
-with col1:
-    odds1 = st.number_input("Selection 1 decimal odds", min_value=1.01, max_value=100.0, value=1.25, step=0.01)
-    market1 = st.text_input("Selection 1 / market", placeholder="e.g. Over 0.5 goals")
-with col2:
-    odds2 = st.number_input("Selection 2 decimal odds", min_value=1.01, max_value=100.0, value=1.25, step=0.01)
-    market2 = st.text_input("Selection 2 / market", placeholder="e.g. Over 0.5 goals")
-combined = odds1 * odds2
-st.metric("Combined odds", f"{combined:.2f}")
-if 1.50 <= combined <= 2.00:
-    st.success("Combined odds are within your target range.")
-else:
-    st.warning("Combined odds are outside your target range (1.50–2.00).")
-st.caption("Combined odds alone do not make a bet safe or profitable. Verify both selections and consider whether each has genuine value.")
-
-st.divider()
-st.caption("LiveBet Scanner is an informational screening tool, not betting advice. Live data may be delayed, incomplete, or unavailable under your provider plan. Never stake money you cannot afford to lose.")
+        st.session_state.stat_snap
